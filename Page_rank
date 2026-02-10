@@ -1,0 +1,265 @@
+import numpy as np
+import pandas as pd
+from numba import njit, prange
+from sklearn.metrics import classification_report, confusion_matrix
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from data_loader import load_graph_and_labels
+
+
+# ===================== Hyperparameters =====================
+MU = 0.5
+ALPHA = 2 / (2 + MU)
+N_ITER = 20
+
+SIGMAS = [0.0, 0.5, 1.0]
+SEED_FRAC = 0.005
+
+# PageRank
+PR_ALPHA = 0.85
+PR_ITER = 10
+# ===========================================================
+
+
+# ===================== Load data ============================
+print("[Data] Loading graph...")
+df, merged, illicit_set, licit_set, known_ids = load_graph_and_labels()
+
+edges = df[["addr_id1", "addr_id2"]].to_numpy(np.int64)
+nodes_unique = np.unique(edges)
+
+node_to_idx = {n: i for i, n in enumerate(nodes_unique)}
+idx_to_node = np.array(nodes_unique, dtype=np.int64)
+N = len(nodes_unique)
+
+src = np.array([node_to_idx[a] for a in edges[:, 0]], dtype=np.int64)
+dst = np.array([node_to_idx[b] for b in edges[:, 1]], dtype=np.int64)
+
+print(f"[Graph] Nodes={N}, Edges={len(src)}")
+# ===========================================================
+
+
+# ===================== Labels ===============================
+y_true = -np.ones(N, dtype=np.int32)
+
+illicit_idx = np.array([node_to_idx[n] for n in illicit_set if n in node_to_idx], dtype=np.int64)
+licit_idx   = np.array([node_to_idx[n] for n in licit_set   if n in node_to_idx], dtype=np.int64)
+
+y_true[illicit_idx] = 1
+y_true[licit_idx]   = 0
+known_mask = (y_true != -1)
+
+print(f"[Labels] Illicit={len(illicit_idx)}, Licit={len(licit_idx)}")
+# ===========================================================
+
+
+# ===================== Degrees ==============================
+deg_out = np.zeros(N, dtype=np.float64)
+deg_in  = np.zeros(N, dtype=np.float64)
+
+for i, j in zip(src, dst):
+    deg_out[i] += 1
+    deg_in[j] += 1
+# ===========================================================
+
+
+# ===================== CSR builder ==========================
+def build_csr(N, row, col):
+    order = np.argsort(row)
+    row = row[order]
+    col = col[order]
+
+    indptr = np.zeros(N + 1, dtype=np.int64)
+    np.add.at(indptr, row + 1, 1)
+    indptr = np.cumsum(indptr)
+    return indptr, col.astype(np.int64)
+
+
+# Incoming adjacency (for PageRank + diffusion)
+indptr_in, indices_in = build_csr(N, dst, src)
+# ===========================================================
+
+
+# ===================== PageRank (Numba) =====================
+@njit(parallel=True, fastmath=True)
+def pagerank_directed(indptr_in, indices_in, deg_out, alpha, n_iter):
+    N = deg_out.shape[0]
+    pr = np.ones(N, dtype=np.float64) / N
+    teleport = (1.0 - alpha) / N
+
+    for _ in range(n_iter):
+        dang = 0.0
+        for i in range(N):
+            if deg_out[i] == 0.0:
+                dang += pr[i]
+
+        dang_share = alpha * dang / N
+        pr_new = np.zeros(N, dtype=np.float64)
+
+        for j in prange(N):
+            s = 0.0
+            for p in range(indptr_in[j], indptr_in[j + 1]):
+                i = indices_in[p]
+                doi = deg_out[i]
+                if doi > 0.0:
+                    s += pr[i] / doi
+
+            pr_new[j] = alpha * s + teleport + dang_share
+
+        pr = pr_new
+
+    return pr
+
+
+print("\n[PageRank] Computing directed PageRank...")
+pr = pagerank_directed(
+    indptr_in,
+    indices_in,
+    deg_out,
+    PR_ALPHA,
+    PR_ITER
+)
+print("[PageRank] Done.")
+print("PR mean:", pr.mean(), "PR max:", pr.max())
+# ===========================================================
+
+
+# ===================== Diffusion kernel =====================
+@njit(parallel=True, fastmath=True)
+def propagate_directed(indptr_in, indices_in, deg_out, deg_in, F, Y, alpha, sigma):
+    N = F.shape[0]
+    F_new = np.empty_like(F)
+
+    for j in prange(N):
+        dij = deg_in[j]
+        if dij < 1.0:
+            dij = 1.0
+
+        s0 = 0.0
+        s1 = 0.0
+
+        for p in range(indptr_in[j], indptr_in[j + 1]):
+            i = indices_in[p]
+            doi = deg_out[i]
+            if doi < 1.0:
+                doi = 1.0
+
+            w = 1.0 / (doi ** (1.0 - sigma))
+            s0 += F[i, 0] * w
+            s1 += F[i, 1] * w
+
+        norm = 1.0 / (dij ** sigma)
+
+        F_new[j, 0] = (1.0 - alpha) * Y[j, 0] + alpha * (s0 * norm)
+        F_new[j, 1] = (1.0 - alpha) * Y[j, 1] + alpha * (s1 * norm)
+
+    return F_new
+# ===========================================================
+
+
+# ===================== Plot function =========================
+def save_confusion_plot(cm, sigma):
+    plt.figure(figsize=(4, 4))
+    sns.heatmap(
+        cm,
+        annot=True,
+        fmt="d",
+        cmap="Blues",
+        xticklabels=["Licit", "Illicit"],
+        yticklabels=["Licit", "Illicit"]
+    )
+    plt.xlabel("Predicted")
+    plt.ylabel("True")
+    plt.title(f"Directed SSL | sigma={sigma}")
+    plt.tight_layout()
+    plt.savefig(f"cm_directed_sigma_{sigma}.png")
+    plt.close()
+# ===========================================================
+
+
+# ===================== Experiments ==========================
+for sigma in SIGMAS:
+
+    print("\n" + "=" * 80)
+    print(f"[RUN] Directed | sigma={sigma} | seeds=topPageRank")
+    print("=" * 80)
+
+    # ---------- PageRank-based seeds ----------
+    k_ill = max(1, int(len(illicit_idx) * SEED_FRAC))
+    k_lic = max(1, int(len(licit_idx) * SEED_FRAC))
+
+    ill_sorted = illicit_idx[np.argsort(pr[illicit_idx])[::-1]]
+    lic_sorted = licit_idx[np.argsort(pr[licit_idx])[::-1]]
+
+    seed_ill = ill_sorted[:k_ill]
+    seed_lic = lic_sorted[:k_lic]
+
+    print("Seeds illicit:", len(seed_ill), "licit:", len(seed_lic))
+    print("Illicit PR mean:", pr[seed_ill].mean(), "max:", pr[seed_ill].max())
+    print("Licit PR mean:", pr[seed_lic].mean(), "max:", pr[seed_lic].max())
+
+    # Masks
+    L_mask = np.zeros(N, dtype=np.bool_)
+    L_mask[seed_ill] = True
+    L_mask[seed_lic] = True
+    U_mask = ~L_mask
+
+    # ===================================================
+    # Initial labels (NORMALIZED per class)
+    # ===================================================
+    Y = np.zeros((N, 2), dtype=np.float64)
+
+    # each class mass = 1
+    Y[seed_lic, 0] = 1.0 / len(seed_lic)
+    Y[seed_ill, 1] = 1.0 / len(seed_ill)
+
+    # sanity check (should be ~1 and ~1)
+    print("Initial mass licit  :", float(Y[:, 0].sum()))
+    print("Initial mass illicit:", float(Y[:, 1].sum()))
+    # ===================================================
+
+    F = Y.copy()
+
+    # Diffusion
+    for _ in range(N_ITER):
+        F = propagate_directed(
+            indptr_in,
+            indices_in,
+            deg_out,
+            deg_in,
+            F,
+            Y,
+            ALPHA,
+            sigma
+        )
+
+    # Evaluation
+    y_pred = (F[:, 1] > F[:, 0]).astype(np.int32)
+    eval_mask = U_mask & known_mask
+
+    yt = y_true[eval_mask]
+    yp = y_pred[eval_mask]
+
+    print("Eval nodes:", len(yt))
+
+    report = classification_report(
+        yt,
+        yp,
+        target_names=["licit", "illicit"],
+        zero_division=0
+    )
+    print(report)
+
+    cm = confusion_matrix(yt, yp, labels=[0, 1])
+    cm_df = pd.DataFrame(
+        cm,
+        index=["True_Licit", "True_Illicit"],
+        columns=["Pred_Licit", "Pred_Illicit"]
+    )
+    print("\nConfusion matrix:")
+    print(cm_df)
+
+    save_confusion_plot(cm, sigma)
+
+print("\n[Done]")
